@@ -178,13 +178,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
 
-            if errors.load(Ordering::Relaxed) > 0 {
-                eprintln!(
-                    "Warning: {} files failed to extract",
-                    errors.load(Ordering::Relaxed)
-                );
-            }
-
             // Third pass: apply folder timestamps only after their contents
             // exist, since creating files inside a folder bumps its
             // modification time.
@@ -192,6 +185,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if entry.is_folder {
                     apply_timestamps(&output_base.join(&entry.name), entry);
                 }
+            }
+
+            let failed = errors.load(Ordering::Relaxed);
+            if failed > 0 {
+                return Err(format!("{failed} files failed to extract").into());
             }
         }
         Commands::Archive {
@@ -482,7 +480,7 @@ fn extract_entry(
         {
             if !resource_fork.is_empty() {
                 let rsrc_path = path.join("..namedfork/rsrc");
-                let _ = fs::write(&rsrc_path, &resource_fork);
+                fs::write(&rsrc_path, &resource_fork)?;
             }
 
             let mut info = [0u8; 32];

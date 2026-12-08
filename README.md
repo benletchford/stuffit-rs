@@ -91,6 +91,8 @@ stuffit list archive.sit --verbose
 stuffit extract archive.sit -o output_dir
 ```
 
+Classic Mac font suitcases can have a zero-byte data fork and store the entire font in the resource fork. Use `stuffit list --verbose archive.sit` to inspect both sizes. On macOS, extract to a volume that supports named resource forks. On Linux and Windows, extraction writes the resource bytes to a sibling file with the suffix `.rsrc`.
+
 ### Create an archive
 
 ```bash
