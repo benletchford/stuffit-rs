@@ -104,6 +104,7 @@ fn cli_extracts_macbinary_wrapped_archive() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Resource forks were extracted"));
     assert_eq!(fs::read(output_dir.join("huff.txt")).unwrap(), b"AAAAAAAA");
     fs::remove_dir_all(output_dir).unwrap();
 }
@@ -133,7 +134,7 @@ fn cli_extracts_wrapped_folder_icon_on_host_filesystem() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("failed to extract"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Resource forks were extracted"));
 
     #[cfg(target_os = "macos")]
     let icon_path = output_dir.join("Folder/Icon\r");
