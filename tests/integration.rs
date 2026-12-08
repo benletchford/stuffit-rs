@@ -724,11 +724,7 @@ mod cli {
 
     /// Get path to the compiled binary
     fn get_binary_path() -> std::path::PathBuf {
-        let mut path = std::env::current_exe().unwrap();
-        path.pop(); // Remove test binary name
-        path.pop(); // Remove 'deps'
-        path.push("stuffit");
-        path
+        env!("CARGO_BIN_EXE_stuffit").into()
     }
 
     #[test]

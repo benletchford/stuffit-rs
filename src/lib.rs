@@ -2356,8 +2356,8 @@ impl ArithmeticEncoder {
         let sym_idx = (symbol - model.first_symbol) as usize;
 
         let mut cumulative = 0u32;
-        for i in 0..sym_idx {
-            cumulative += model.frequencies[i] as u32;
+        for &frequency in &model.frequencies[..sym_idx] {
+            cumulative += frequency as u32;
         }
         let sym_size = model.frequencies[sym_idx] as u32;
         let sym_tot = model.total_frequency;
