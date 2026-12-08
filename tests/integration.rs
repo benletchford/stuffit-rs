@@ -149,6 +149,21 @@ fn cli_extracts_wrapped_folder_icon_on_host_filesystem() {
     fs::remove_dir_all(output_dir).unwrap();
 }
 
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn cli_reports_resource_sidecar_write_failure() {
+    let dir = std::env::temp_dir().join(format!("stuffit-blocked-sidecar-{}", std::process::id()));
+    fs::create_dir_all(dir.join("Folder/Icon.rsrc")).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_stuffit"))
+        .args(["extract", "tests/fixtures/windows_icon.sit.bin", "-o"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Error extracting Folder/Icon"));
+}
+
 // ============================================================================
 // Shared Utilities
 // ============================================================================
