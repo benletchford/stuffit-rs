@@ -191,6 +191,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if failed > 0 {
                 return Err(format!("{failed} files failed to extract").into());
             }
+            if archive.entries.iter().any(|entry| {
+                !entry.is_folder && (entry.rsrc_ulen > 0 || !entry.resource_fork.is_empty())
+            }) {
+                #[cfg(target_os = "macos")]
+                eprintln!("Resource forks were extracted. A file can show zero bytes and still contain a font. Keep the original .sit or use a backup tool that preserves macOS resource forks.");
+                #[cfg(not(target_os = "macos"))]
+                eprintln!("Resource forks were extracted. Keep the .rsrc files alongside their matching files when copying or backing up this folder.");
+            }
         }
         Commands::Archive {
             output,
