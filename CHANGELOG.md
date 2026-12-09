@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1](https://github.com/benletchford/stuffit-rs/compare/v0.4.0...v0.4.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* explain how to preserve extracted resource forks ([02af89a](https://github.com/benletchford/stuffit-rs/commit/02af89aa8595da083f1e66c4d3f44e613399083e))
+* report resource fork extraction failures ([e948278](https://github.com/benletchford/stuffit-rs/commit/e94827813934ba685f4b14936a75d36b3b75de92))
+
 ## [0.4.0](https://github.com/benletchford/stuffit-rs/compare/v0.3.1...v0.4.0) (2026-10-05)
 
 
