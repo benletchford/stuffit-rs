@@ -1516,12 +1516,29 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline(always)]
     fn fill_buf(&mut self) {
+        if self.bits_in_buf <= 32 {
+            if let Some(chunk) = self.data.get(self.pos..).and_then(|s| s.get(..4)) {
+                let word = u32::from_le_bytes(chunk.try_into().unwrap()) as u64;
+                self.bit_buf |= word << self.bits_in_buf;
+                self.pos += 4;
+                self.bits_in_buf += 32;
+                return;
+            }
+        }
         while self.bits_in_buf <= 56 && self.pos < self.data.len() {
             self.bit_buf |= (self.data[self.pos] as u64) << self.bits_in_buf;
             self.pos += 1;
             self.bits_in_buf += 8;
         }
+    }
+
+    #[inline(always)]
+    fn consume_bits_le(&mut self, n: u32) {
+        let available = n.min(self.bits_in_buf);
+        self.bit_buf >>= available;
+        self.bits_in_buf -= available;
     }
 
     // Low-bit-first reading used by SIT13. Classic streams may omit trailing
@@ -1593,11 +1610,52 @@ impl<'a> BitReader<'a> {
 
 // --- HuffmanDecoder ---
 
+#[derive(Clone)]
 struct HuffmanDecoder {
     tree: Vec<[i32; 2]>,
+    fast_table: Vec<i32>,
 }
 
+const HUFFMAN_FAST_BITS: usize = 10;
+const HUFFMAN_FAST_MASK: usize = (1 << HUFFMAN_FAST_BITS) - 1;
+
 impl HuffmanDecoder {
+    fn build_fast_table(tree: &[[i32; 2]]) -> Vec<i32> {
+        let mut table = vec![i32::MIN; 1 << HUFFMAN_FAST_BITS];
+        for (bits, slot) in table.iter_mut().enumerate() {
+            let mut node = 0usize;
+            let mut val = i32::MIN;
+            for depth in 0..HUFFMAN_FAST_BITS {
+                if tree[node][0] == tree[node][1] {
+                    let sym = tree[node][0];
+                    if sym >= 0 {
+                        val = ((depth as i32) << 16) | sym;
+                    }
+                    break;
+                }
+                let bit = (bits >> depth) & 1;
+                let next = tree[node][bit];
+                if next == i32::MIN {
+                    val = i32::MIN;
+                    break;
+                }
+                node = next as usize;
+                if depth == HUFFMAN_FAST_BITS - 1 {
+                    if tree[node][0] == tree[node][1] {
+                        let sym = tree[node][0];
+                        if sym >= 0 {
+                            val = ((HUFFMAN_FAST_BITS as i32) << 16) | sym;
+                        }
+                    } else {
+                        val = -(node as i32);
+                    }
+                }
+            }
+            *slot = val;
+        }
+        table
+    }
+
     fn from_lengths(lengths: &[i32], num_symbols: usize) -> Self {
         let mut tree = vec![[i32::MIN, i32::MIN]];
         let mut code = 0u32;
@@ -1621,7 +1679,8 @@ impl HuffmanDecoder {
             }
             code <<= 1;
         }
-        Self { tree }
+        let fast_table = Self::build_fast_table(&tree);
+        Self { tree, fast_table }
     }
 
     fn from_explicit_codes(codes: &[u32], lengths: &[i32], num_symbols: usize) -> Self {
@@ -1644,19 +1703,31 @@ impl HuffmanDecoder {
             tree[node][0] = i as i32;
             tree[node][1] = i as i32;
         }
-        Self { tree }
+        let fast_table = Self::build_fast_table(&tree);
+        Self { tree, fast_table }
     }
 
+    #[inline(always)]
     fn decode_le(&self, reader: &mut BitReader) -> i32 {
-        let mut node = 0;
+        if reader.bits_in_buf < HUFFMAN_FAST_BITS as u32 {
+            reader.fill_buf();
+        }
+        let peek = (reader.bit_buf as usize) & HUFFMAN_FAST_MASK;
+        let entry = self.fast_table[peek];
+        if entry >= 0 {
+            reader.consume_bits_le((entry >> 16) as u32);
+            return entry & 0xffff;
+        }
+        if entry == i32::MIN {
+            return -1;
+        }
+        reader.consume_bits_le(HUFFMAN_FAST_BITS as u32);
+        let mut node = (-entry) as usize;
         loop {
             if self.tree[node][0] == self.tree[node][1] {
                 return self.tree[node][0];
             }
             let bit = reader.read_bits_le(1) as usize;
-            if bit >= 2 {
-                return -1;
-            }
             let next = self.tree[node][bit];
             if next == i32::MIN {
                 return -1;
@@ -1993,9 +2064,7 @@ impl<'a> Sit13Decoder<'a> {
             let metacode = HuffmanDecoder::from_explicit_codes(&META_CODES, &META_CODE_LENGTHS, 37);
             let first = self.alloc_and_parse_code(321, &metacode)?;
             let second = if (first_byte & 0x08) != 0 {
-                HuffmanDecoder {
-                    tree: first.tree.clone(),
-                }
+                first.clone()
             } else {
                 self.alloc_and_parse_code(321, &metacode)?
             };
@@ -2049,12 +2118,21 @@ impl<'a> Sit13Decoder<'a> {
                 if offset > output.len() {
                     break;
                 }
-                for _ in 0..length {
-                    if output.len() >= uncomp_len {
-                        break;
+                let copy_len = length.min(uncomp_len - output.len());
+                if offset == 1 {
+                    let b = *output.last().unwrap();
+                    output.resize(output.len() + copy_len, b);
+                } else if offset >= copy_len {
+                    let start = output.len() - offset;
+                    output.extend_from_within(start..start + copy_len);
+                } else {
+                    let mut rem = copy_len;
+                    while rem > 0 {
+                        let step = rem.min(offset);
+                        let start = output.len() - offset;
+                        output.extend_from_within(start..start + step);
+                        rem -= step;
                     }
-                    let b = output[output.len() - offset];
-                    output.push(b);
                 }
             } else {
                 break;
@@ -2204,10 +2282,14 @@ impl<'a> SitHuffmanDecoder<'a> {
 
 // --- StuffIt 15 Implementation ---
 
+const ARITH_MAX_SYMBOLS: usize = 128;
+const ARITH_BLOCK_COUNT: usize = ARITH_MAX_SYMBOLS / 8;
+
 struct ArithmeticModel {
     first_symbol: u16,
     num_symbols: usize,
-    frequencies: Vec<u16>,
+    frequencies: [u16; ARITH_MAX_SYMBOLS],
+    block_sums: [u16; ARITH_BLOCK_COUNT],
     total_frequency: u32,
     increment: u16,
     limit: u32,
@@ -2215,36 +2297,120 @@ struct ArithmeticModel {
 
 impl ArithmeticModel {
     fn new(first_symbol: u16, num_symbols: usize, increment: u16, limit: u32) -> Self {
-        Self {
+        debug_assert!(num_symbols > 0 && num_symbols <= ARITH_MAX_SYMBOLS);
+        debug_assert!(limit < ARITH_RECIP_TABLE_LEN as u32);
+        let mut model = Self {
             first_symbol,
             num_symbols,
-            frequencies: vec![increment; num_symbols],
-            total_frequency: num_symbols as u32 * increment as u32,
+            frequencies: [0; ARITH_MAX_SYMBOLS],
+            block_sums: [0; ARITH_BLOCK_COUNT],
+            total_frequency: 0,
             increment,
             limit,
-        }
+        };
+        model.reset();
+        model
     }
 
     fn reset(&mut self) {
         self.total_frequency = self.num_symbols as u32 * self.increment as u32;
-        self.frequencies.fill(self.increment);
+        self.frequencies[..self.num_symbols].fill(self.increment);
+        self.block_sums.fill(0);
+        let full_blocks = self.num_symbols >> 3;
+        self.block_sums[..full_blocks].fill(self.increment * 8);
+        let rem = self.num_symbols & 7;
+        if rem != 0 {
+            self.block_sums[full_blocks] = self.increment * rem as u16;
+        }
     }
 
+    #[inline(always)]
     fn update(&mut self, sym_idx: usize) {
+        self.frequencies[sym_idx] += self.increment;
+        self.block_sums[sym_idx >> 3] += self.increment;
+        self.total_frequency += self.increment as u32;
+        if self.total_frequency > self.limit {
+            self.rescale();
+        }
+    }
+
+    #[inline(always)]
+    fn update_small(&mut self, sym_idx: usize) {
         self.frequencies[sym_idx] += self.increment;
         self.total_frequency += self.increment as u32;
         if self.total_frequency > self.limit {
-            self.total_frequency = 0;
-            for f in &mut self.frequencies {
-                *f = (*f + 1) >> 1;
-                self.total_frequency += *f as u32;
-            }
+            self.rescale();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rescale(&mut self) {
+        self.total_frequency = 0;
+        self.block_sums.fill(0);
+        for (i, f) in self.frequencies[..self.num_symbols].iter_mut().enumerate() {
+            let halved = (*f + 1) >> 1;
+            *f = halved;
+            self.block_sums[i >> 3] += halved;
+            self.total_frequency += halved as u32;
         }
     }
 }
 
+struct BeBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u64,
+    bits_in_buf: u32,
+}
+
+impl<'a> BeBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bit_buf: 0,
+            bits_in_buf: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if let Some(chunk) = self.data.get(self.pos..).and_then(|s| s.get(..4)) {
+            let word = u32::from_be_bytes(chunk.try_into().unwrap()) as u64;
+            self.bit_buf |= word << (32 - self.bits_in_buf);
+            self.pos += 4;
+            self.bits_in_buf += 32;
+        } else {
+            self.refill_tail();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_tail(&mut self) {
+        while self.bits_in_buf <= 56 && self.pos < self.data.len() {
+            self.bit_buf |= (self.data[self.pos] as u64) << (56 - self.bits_in_buf);
+            self.pos += 1;
+            self.bits_in_buf += 8;
+        }
+    }
+
+    #[inline(always)]
+    fn read_bits(&mut self, n: u32) -> u32 {
+        debug_assert!((1..=26).contains(&n));
+        if self.bits_in_buf < n {
+            self.refill();
+        }
+        let res = (self.bit_buf >> (64 - n)) as u32;
+        self.bit_buf <<= n;
+        self.bits_in_buf = self.bits_in_buf.saturating_sub(n);
+        res
+    }
+}
+
 struct ArithmeticDecoder<'a> {
-    reader: BitReader<'a>,
+    reader: BeBitReader<'a>,
     range: u32,
     code: u32,
 }
@@ -2252,13 +2418,93 @@ struct ArithmeticDecoder<'a> {
 const ARITH_BITS: u32 = 26;
 const ARITH_ONE: u32 = 1 << (ARITH_BITS - 1);
 const ARITH_HALF: u32 = 1 << (ARITH_BITS - 2);
+const ARITH_HALF_LZ: u32 = ARITH_HALF.leading_zeros();
+const ARITH_RECIP_SHIFT: u32 = 38;
+const ARITH_RECIP_TABLE_LEN: usize = 1025;
+const ARITH_RECIP_38: [u64; ARITH_RECIP_TABLE_LEN] = {
+    let mut table = [0u64; ARITH_RECIP_TABLE_LEN];
+    let mut d = 1usize;
+    while d < ARITH_RECIP_TABLE_LEN {
+        table[d] = (1u64 << ARITH_RECIP_SHIFT).div_ceil(d as u64);
+        d += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn arith_renorm_factor(range: u32, total_frequency: u32) -> u32 {
+    let idx = total_frequency as usize;
+    if idx < ARITH_RECIP_TABLE_LEN && idx != 0 && range <= ARITH_ONE {
+        ((u64::from(range) * ARITH_RECIP_38[idx]) >> ARITH_RECIP_SHIFT) as u32
+    } else {
+        range / total_frequency
+    }
+}
+
+#[inline(always)]
+fn prefix_select_4(vals: &[u16], target: u32) -> (usize, u32) {
+    let p0 = u32::from(vals[0]);
+    let p1 = p0 + u32::from(vals[1]);
+    let p2 = p1 + u32::from(vals[2]);
+    let idx = usize::from(p0 <= target) + usize::from(p1 <= target) + usize::from(p2 <= target);
+    let cums = [0, p0, p1, p2];
+    (idx, cums[idx])
+}
+
+#[inline(always)]
+fn prefix_select_8(vals: &[u16], target: u32) -> (usize, u32) {
+    let f0 = u32::from(vals[0]);
+    let f1 = u32::from(vals[1]);
+    let f2 = u32::from(vals[2]);
+    let f3 = u32::from(vals[3]);
+    let f4 = u32::from(vals[4]);
+    let f5 = u32::from(vals[5]);
+    let f6 = u32::from(vals[6]);
+
+    // Depth-3 parallel prefix sums (computed in the shadow of `code / renorm_factor`).
+    let p0 = f0;
+    let p1 = f0 + f1;
+    let s23 = f2 + f3;
+    let p2 = p1 + f2;
+    let p3 = p1 + s23;
+    let s45 = f4 + f5;
+    let p4 = p3 + f4;
+    let p5 = p3 + s45;
+    let p6 = p5 + f6;
+
+    let idx = usize::from(p0 <= target)
+        + usize::from(p1 <= target)
+        + usize::from(p2 <= target)
+        + usize::from(p3 <= target)
+        + usize::from(p4 <= target)
+        + usize::from(p5 <= target)
+        + usize::from(p6 <= target);
+    let cums = [0, p0, p1, p2, p3, p4, p5, p6];
+    (idx, cums[idx])
+}
+
+#[inline(always)]
+fn prefix_select_16(vals: &[u16], target: u32) -> (usize, u32) {
+    let lo_sum: u32 = u32::from(vals[0])
+        + u32::from(vals[1])
+        + u32::from(vals[2])
+        + u32::from(vals[3])
+        + u32::from(vals[4])
+        + u32::from(vals[5])
+        + u32::from(vals[6])
+        + u32::from(vals[7]);
+    if lo_sum <= target {
+        let (k, c) = prefix_select_8(&vals[8..16], target - lo_sum);
+        (8 + k, lo_sum + c)
+    } else {
+        prefix_select_8(&vals[0..8], target)
+    }
+}
 
 impl<'a> ArithmeticDecoder<'a> {
-    fn new(mut reader: BitReader<'a>) -> Self {
-        let mut code = 0;
-        for _ in 0..ARITH_BITS {
-            code = (code << 1) | (reader.read_bit_be() as u32);
-        }
+    fn new(data: &'a [u8]) -> Self {
+        let mut reader = BeBitReader::new(data);
+        let code = reader.read_bits(ARITH_BITS);
         Self {
             reader,
             range: ARITH_ONE,
@@ -2266,35 +2512,143 @@ impl<'a> ArithmeticDecoder<'a> {
         }
     }
 
-    fn next_symbol(&mut self, model: &mut ArithmeticModel) -> u16 {
-        let freq = self.code / (self.range / model.total_frequency);
-        let mut cumulative = 0;
-        let mut n = 0;
-        while n < model.num_symbols - 1 {
-            if cumulative + model.frequencies[n] as u32 > freq {
-                break;
-            }
-            cumulative += model.frequencies[n] as u32;
-            n += 1;
-        }
-
-        let sym_size = model.frequencies[n] as u32;
-        let sym_tot = model.total_frequency;
-
-        let renorm_factor = self.range / sym_tot;
+    #[inline(always)]
+    fn finish_symbol(
+        &mut self,
+        code: u32,
+        renorm_factor: u32,
+        cumulative: u32,
+        sym_size: u32,
+        is_last: bool,
+    ) {
         let low_incr = renorm_factor * cumulative;
-        self.code -= low_incr;
-        if cumulative + sym_size == sym_tot {
+        self.code = code - low_incr;
+        if is_last {
             self.range -= low_incr;
         } else {
             self.range = sym_size * renorm_factor;
         }
-
-        while self.range <= ARITH_HALF {
-            self.range <<= 1;
-            self.code = (self.code << 1) | (self.reader.read_bit_be() as u32);
+        if self.range <= ARITH_HALF && self.range > 0 {
+            let shift = (self.range - 1).leading_zeros() - ARITH_HALF_LZ;
+            self.range <<= shift;
+            self.code = (self.code << shift) | self.reader.read_bits(shift);
         }
+    }
 
+    #[inline(always)]
+    fn next_selector(&mut self, model: &mut ArithmeticModel) -> u16 {
+        let sym_tot = model.total_frequency;
+        let renorm_factor = arith_renorm_factor(self.range, sym_tot);
+        let code = self.code;
+        let freq = code / renorm_factor;
+
+        // Compute the 10 prefix sums in parallel with `code / renorm_factor`,
+        // then select the symbol index branchlessly to avoid ~15-cycle mispredicts.
+        let f = &model.frequencies;
+        let f0 = u32::from(f[0]);
+        let f1 = u32::from(f[1]);
+        let f2 = u32::from(f[2]);
+        let f3 = u32::from(f[3]);
+        let f4 = u32::from(f[4]);
+        let f5 = u32::from(f[5]);
+        let f6 = u32::from(f[6]);
+        let f7 = u32::from(f[7]);
+        let f8 = u32::from(f[8]);
+        let f9 = u32::from(f[9]);
+
+        let p0 = f0;
+        let p1 = f0 + f1;
+        let s23 = f2 + f3;
+        let p2 = p1 + f2;
+        let p3 = p1 + s23;
+        let s45 = f4 + f5;
+        let p4 = p3 + f4;
+        let p5 = p3 + s45;
+        let s67 = f6 + f7;
+        let p6 = p5 + f6;
+        let p7 = p5 + s67;
+        let p8 = p7 + f8;
+        let p9 = p8 + f9;
+
+        let n = usize::from(p0 <= freq)
+            + usize::from(p1 <= freq)
+            + usize::from(p2 <= freq)
+            + usize::from(p3 <= freq)
+            + usize::from(p4 <= freq)
+            + usize::from(p5 <= freq)
+            + usize::from(p6 <= freq)
+            + usize::from(p7 <= freq)
+            + usize::from(p8 <= freq)
+            + usize::from(p9 <= freq);
+        let cums = [0, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9];
+        let cumulative = cums[n];
+        let sym_size = u32::from(f[n]);
+
+        self.finish_symbol(code, renorm_factor, cumulative, sym_size, n == 10);
+        model.update_small(n);
+        n as u16
+    }
+
+    fn next_symbol(&mut self, model: &mut ArithmeticModel) -> u16 {
+        let sym_tot = model.total_frequency;
+        let renorm_factor = arith_renorm_factor(self.range, sym_tot);
+        let code = self.code;
+        let freq = code / renorm_factor;
+        let num = model.num_symbols;
+        let last = (num - 1).min(ARITH_MAX_SYMBOLS - 1);
+
+        let (n, cumulative) = match num {
+            2 => {
+                let p0 = u32::from(model.frequencies[0]);
+                if p0 <= freq {
+                    (1, p0)
+                } else {
+                    (0, 0)
+                }
+            }
+            4 => prefix_select_4(&model.frequencies[..4], freq),
+            8 => prefix_select_8(&model.frequencies[..8], freq),
+            16 => {
+                let b0 = u32::from(model.block_sums[0]);
+                let (base, base_cum) = if b0 <= freq { (8, b0) } else { (0, 0) };
+                let (k, c) = prefix_select_8(&model.frequencies[base..base + 8], freq - base_cum);
+                (base + k, base_cum + c)
+            }
+            32 => {
+                let (b, base_cum) = prefix_select_4(&model.block_sums[..4], freq);
+                let base = b << 3;
+                let (k, c) = prefix_select_8(&model.frequencies[base..base + 8], freq - base_cum);
+                (base + k, base_cum + c)
+            }
+            64 => {
+                let (b, base_cum) = prefix_select_8(&model.block_sums[..8], freq);
+                let base = b << 3;
+                let (k, c) = prefix_select_8(&model.frequencies[base..base + 8], freq - base_cum);
+                (base + k, base_cum + c)
+            }
+            128 => {
+                let (b, base_cum) = prefix_select_16(&model.block_sums[..16], freq);
+                let base = b << 3;
+                let (k, c) = prefix_select_8(&model.frequencies[base..base + 8], freq - base_cum);
+                (base + k, base_cum + c)
+            }
+            _ => {
+                let mut cumulative = 0u32;
+                let mut idx = 0usize;
+                for &f in &model.frequencies[..last] {
+                    let next_cum = cumulative + u32::from(f);
+                    if next_cum > freq {
+                        break;
+                    }
+                    cumulative = next_cum;
+                    idx += 1;
+                }
+                (idx, cumulative)
+            }
+        };
+
+        let sym_size = u32::from(model.frequencies[n]);
+        self.finish_symbol(code, renorm_factor, cumulative, sym_size, n == last);
         let res = model.first_symbol + n as u16;
         model.update(n);
         res
@@ -2672,6 +3026,295 @@ fn compress_arsenic(data: &[u8]) -> Vec<u8> {
     encoder.compress(data)
 }
 
+#[inline(always)]
+fn mtf_move_to_front(mtf: &mut [u8; 256], symbol: usize) -> u8 {
+    let val = mtf[symbol];
+    if symbol < 16 {
+        let lo = u128::from_le_bytes(mtf[0..16].try_into().unwrap());
+        let keep_mask = u128::MAX
+            .checked_shl(((symbol + 1) * 8) as u32)
+            .unwrap_or(0);
+        let shifted = ((lo << 8) | u128::from(val)) & !keep_mask;
+        let updated = (lo & keep_mask) | shifted;
+        mtf[0..16].copy_from_slice(&updated.to_le_bytes());
+    } else {
+        // Shift mtf[0..symbol] up by 1 byte in 16-byte chunks without calling libc memmove.
+        let mut pos = symbol;
+        while pos >= 16 {
+            let chunk: [u8; 16] = mtf[pos - 16..pos].try_into().unwrap();
+            mtf[pos - 15..pos + 1].copy_from_slice(&chunk);
+            pos -= 16;
+        }
+        if pos > 0 {
+            let lo = u128::from_le_bytes(mtf[0..16].try_into().unwrap());
+            let keep_mask = u128::MAX.checked_shl(((pos + 1) * 8) as u32).unwrap_or(0);
+            let shifted = ((lo << 8) | u128::from(val)) & !keep_mask;
+            let updated = (lo & keep_mask) | shifted;
+            mtf[0..16].copy_from_slice(&updated.to_le_bytes());
+        } else {
+            mtf[0] = val;
+        }
+    }
+    val
+}
+
+#[inline(always)]
+fn emit_rle_byte(b: u8, count: &mut u32, last: &mut u8, out: &mut [u8], out_pos: &mut usize) {
+    if *count == 4 {
+        *count = 0;
+        if b != 0 {
+            let emit = (b as usize).min(out.len() - *out_pos);
+            out[*out_pos..*out_pos + emit].fill(*last);
+            *out_pos += emit;
+        }
+    } else {
+        if b == *last {
+            *count += 1;
+        } else {
+            *count = 1;
+            *last = b;
+        }
+        out[*out_pos] = b;
+        *out_pos += 1;
+    }
+}
+
+#[inline(never)]
+fn unbwt_rle_plain(
+    transform: &mut [u32],
+    stream_bufs: &mut Vec<Vec<u8>>,
+    start_idx: usize,
+    out: &mut [u8],
+) -> usize {
+    const LANES: usize = 8;
+    const CHECKPOINTS: usize = 64;
+    const MARK: u32 = 1u32 << 31;
+
+    let n = transform.len();
+    let max_out = out.len();
+    let mut out_pos = 0usize;
+    let mut byte_count = 0usize;
+    let mut count = 0u32;
+    let mut last = 0u8;
+
+    // For large blocks (<= 2^23 so bit 31 of `transform` is free), place 64
+    // checkpoints and chase 8 active streams simultaneously with work-stealing
+    // so all 8 memory-level-parallelism lanes stay saturated across >90% of
+    // the block instead of stalling on a single-stream random-walk tail.
+    if (16_384..=(1 << 23)).contains(&n) && max_out > 0 {
+        if stream_bufs.len() < CHECKPOINTS {
+            stream_bufs.resize_with(CHECKPOINTS, Vec::new);
+        }
+
+        let mut starts = [0usize; CHECKPOINTS];
+        starts[0] = start_idx;
+        let stride = n / CHECKPOINTS;
+        for c in 1..CHECKPOINTS {
+            let mut s = (c * stride) % n;
+            while starts[..c].contains(&s) {
+                s += 1;
+                if s == n {
+                    s = 0;
+                }
+            }
+            starts[c] = s;
+        }
+
+        for &s in &starts {
+            transform[s] |= MARK;
+        }
+
+        let mut cur = [0usize; LANES];
+        let mut lane_cp = [0usize; LANES];
+        let mut lane_done = [false; LANES];
+        let mut next_stream = [0u8; CHECKPOINTS];
+        let mut next_unstarted = LANES;
+
+        for l in 0..LANES {
+            lane_cp[l] = l;
+            let e = transform[starts[l]];
+            stream_bufs[l].clear();
+            stream_bufs[l].push(e as u8);
+            cur[l] = ((e & !MARK) >> 8) as usize;
+        }
+
+        // Hot path: keep all 8 lanes busy by refilling finished lanes from the
+        // 64 checkpoints until all checkpoints have been claimed.
+        let mut exhausted = false;
+        while !exhausted {
+            loop {
+                let e0 = transform[cur[0]];
+                let e1 = transform[cur[1]];
+                let e2 = transform[cur[2]];
+                let e3 = transform[cur[3]];
+                let e4 = transform[cur[4]];
+                let e5 = transform[cur[5]];
+                let e6 = transform[cur[6]];
+                let e7 = transform[cur[7]];
+                if ((e0 | e1 | e2 | e3 | e4 | e5 | e6 | e7) & MARK) != 0 {
+                    break;
+                }
+                stream_bufs[lane_cp[0]].push(e0 as u8);
+                cur[0] = (e0 >> 8) as usize;
+                stream_bufs[lane_cp[1]].push(e1 as u8);
+                cur[1] = (e1 >> 8) as usize;
+                stream_bufs[lane_cp[2]].push(e2 as u8);
+                cur[2] = (e2 >> 8) as usize;
+                stream_bufs[lane_cp[3]].push(e3 as u8);
+                cur[3] = (e3 >> 8) as usize;
+                stream_bufs[lane_cp[4]].push(e4 as u8);
+                cur[4] = (e4 >> 8) as usize;
+                stream_bufs[lane_cp[5]].push(e5 as u8);
+                cur[5] = (e5 >> 8) as usize;
+                stream_bufs[lane_cp[6]].push(e6 as u8);
+                cur[6] = (e6 >> 8) as usize;
+                stream_bufs[lane_cp[7]].push(e7 as u8);
+                cur[7] = (e7 >> 8) as usize;
+            }
+
+            for l in 0..LANES {
+                while (transform[cur[l]] & MARK) != 0 {
+                    let target = cur[l];
+                    next_stream[lane_cp[l]] =
+                        starts.iter().position(|&s| s == target).unwrap() as u8;
+                    if next_unstarted < CHECKPOINTS {
+                        let c = next_unstarted;
+                        next_unstarted += 1;
+                        lane_cp[l] = c;
+                        let e = transform[starts[c]];
+                        stream_bufs[c].clear();
+                        stream_bufs[c].push(e as u8);
+                        cur[l] = ((e & !MARK) >> 8) as usize;
+                    } else {
+                        lane_done[l] = true;
+                        exhausted = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Drain the final <= 7 active lanes after all 64 checkpoints are claimed.
+        let mut active = [0usize; LANES];
+        let mut active_len = 0usize;
+        for (l, &done) in lane_done.iter().enumerate() {
+            if !done {
+                active[active_len] = l;
+                active_len += 1;
+            }
+        }
+        while active_len > 0 {
+            let mut i = 0;
+            while i < active_len {
+                let l = active[i];
+                let e = transform[cur[l]];
+                if (e & MARK) != 0 {
+                    let target = cur[l];
+                    next_stream[lane_cp[l]] =
+                        starts.iter().position(|&s| s == target).unwrap() as u8;
+                    active_len -= 1;
+                    active[i] = active[active_len];
+                } else {
+                    stream_bufs[lane_cp[l]].push(e as u8);
+                    cur[l] = (e >> 8) as usize;
+                    i += 1;
+                }
+            }
+        }
+
+        // Stitch the streams starting from checkpoint 0 and run sequential RLE-4 decode.
+        let mut stream = 0usize;
+        while byte_count < n && out_pos < max_out {
+            let chunk = &stream_bufs[stream];
+            let take = chunk.len().min(n - byte_count);
+            for &b in &chunk[..take] {
+                if count == 4 {
+                    count = 0;
+                    if b != 0 {
+                        let emit = (b as usize).min(max_out - out_pos);
+                        out[out_pos..out_pos + emit].fill(last);
+                        out_pos += emit;
+                        if out_pos == max_out {
+                            break;
+                        }
+                    }
+                } else {
+                    if b == last {
+                        count += 1;
+                    } else {
+                        count = 1;
+                        last = b;
+                    }
+                    out[out_pos] = b;
+                    out_pos += 1;
+                    if out_pos == max_out {
+                        break;
+                    }
+                }
+            }
+            byte_count += take;
+            stream = next_stream[stream] as usize;
+        }
+        return out_pos;
+    }
+
+    let mut idx = start_idx;
+    while byte_count < n && out_pos < max_out {
+        let entry = transform[idx];
+        idx = (entry >> 8) as usize;
+        let b = entry as u8;
+        byte_count += 1;
+        emit_rle_byte(b, &mut count, &mut last, out, &mut out_pos);
+    }
+    out_pos
+}
+
+#[cold]
+#[inline(never)]
+fn unbwt_rle_randomized(transform: &[u32], start_idx: usize, out: &mut [u8]) -> usize {
+    let n = transform.len();
+    let max_out = out.len();
+    let mut out_pos = 0usize;
+    let mut byte_count = 0usize;
+    let mut idx = start_idx;
+    let mut count = 0u32;
+    let mut last = 0u8;
+    let mut rand_idx = 0usize;
+    let mut rand_val = RANDOMIZATION_TABLE[0] as usize;
+
+    while byte_count < n && out_pos < max_out {
+        let entry = transform[idx];
+        idx = (entry >> 8) as usize;
+        let mut b = entry as u8;
+
+        if rand_val == byte_count {
+            b ^= 1;
+            rand_idx = (rand_idx + 1) & 255;
+            rand_val += RANDOMIZATION_TABLE[rand_idx] as usize;
+        }
+        byte_count += 1;
+
+        if count == 4 {
+            count = 0;
+            if b != 0 {
+                let emit = (b as usize).min(max_out - out_pos);
+                out[out_pos..out_pos + emit].fill(last);
+                out_pos += emit;
+            }
+        } else {
+            if b == last {
+                count += 1;
+            } else {
+                count = 1;
+                last = b;
+            }
+            out[out_pos] = b;
+            out_pos += 1;
+        }
+    }
+    out_pos
+}
+
 struct SitArsenicDecoder<'a> {
     decoder: ArithmeticDecoder<'a>,
 }
@@ -2679,12 +3322,13 @@ struct SitArsenicDecoder<'a> {
 impl<'a> SitArsenicDecoder<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self {
-            decoder: ArithmeticDecoder::new(BitReader::new(data)),
+            decoder: ArithmeticDecoder::new(data),
         }
     }
 
     fn decompress(&mut self, uncomp_len: usize) -> Result<Vec<u8>, SitError> {
-        let mut output = Vec::with_capacity(uncomp_len);
+        let mut output = vec![0u8; uncomp_len];
+        let mut out_pos = 0usize;
         let mut initial_model = ArithmeticModel::new(0, 2, 1, 256);
 
         if self.decoder.read_bit_string(&mut initial_model, 8) != 'A' as u32 {
@@ -2699,7 +3343,7 @@ impl<'a> SitArsenicDecoder<'a> {
         }
 
         let block_bits = self.decoder.read_bit_string(&mut initial_model, 4) + 9;
-        let block_size = 1 << block_bits;
+        let block_size = 1usize << block_bits;
 
         let mut selector_model = ArithmeticModel::new(0, 11, 8, 1024);
         let mut mtf_models = [
@@ -2712,7 +3356,11 @@ impl<'a> SitArsenicDecoder<'a> {
             ArithmeticModel::new(128, 128, 1, 1024),
         ];
 
-        while output.len() < uncomp_len {
+        let mut block = Vec::with_capacity(block_size);
+        let mut transform = Vec::new();
+        let mut stream_bufs: Vec<Vec<u8>> = Vec::new();
+
+        while out_pos < uncomp_len {
             if self.decoder.next_symbol(&mut initial_model) != 0 {
                 break;
             }
@@ -2721,58 +3369,37 @@ impl<'a> SitArsenicDecoder<'a> {
             let transform_index_start =
                 self.decoder.read_bit_string(&mut initial_model, block_bits) as usize;
 
-            let mut block = Vec::with_capacity(block_size);
-            // Move-to-front list. Fetching index `symbol` and moving it to
-            // the head is a memmove of `symbol` bytes -- and MTF exists
-            // precisely so that `symbol` is usually tiny.
+            block.clear();
             let mut mtf: [u8; 256] = std::array::from_fn(|index| index as u8);
 
             loop {
-                let sel = self.decoder.next_symbol(&mut selector_model);
+                let mut sel = self.decoder.next_selector(&mut selector_model);
                 if sel <= 1 {
-                    let mut zero_state = 1;
-                    let mut zero_count = 0;
-                    let mut current_sel = sel;
-                    while current_sel < 2 {
-                        if current_sel == 0 {
-                            zero_count += zero_state;
-                        } else {
-                            zero_count += 2 * zero_state;
-                        }
-                        zero_state *= 2;
-                        current_sel = self.decoder.next_symbol(&mut selector_model);
+                    let mut zero_state = 1usize;
+                    let mut zero_count = 0usize;
+                    while sel < 2 {
+                        zero_count = zero_count.saturating_add((sel as usize + 1) * zero_state);
+                        zero_state <<= 1;
+                        sel = self.decoder.next_selector(&mut selector_model);
                     }
-                    let sym = mtf[0];
-                    for _ in 0..zero_count {
-                        block.push(sym);
-                    }
-                    if current_sel == 10 {
+                    if block.len().saturating_add(zero_count) > (1 << 24) {
+                        block.clear();
                         break;
                     }
-                    let symbol = if current_sel == 2 {
-                        1
-                    } else {
-                        self.decoder
-                            .next_symbol(&mut mtf_models[current_sel as usize - 3])
-                            as usize
-                    };
-                    let val = mtf[symbol];
-                    mtf.copy_within(0..symbol, 1);
-                    mtf[0] = val;
-                    block.push(val);
-                } else if sel == 10 {
-                    break;
-                } else {
-                    let symbol = if sel == 2 {
-                        1
-                    } else {
-                        self.decoder.next_symbol(&mut mtf_models[sel as usize - 3]) as usize
-                    };
-                    let val = mtf[symbol];
-                    mtf.copy_within(0..symbol, 1);
-                    mtf[0] = val;
-                    block.push(val);
+                    let sym = mtf[0];
+                    block.resize(block.len() + zero_count, sym);
                 }
+                if sel == 10 {
+                    break;
+                }
+                let val = if sel == 2 {
+                    mtf.swap(0, 1);
+                    mtf[0]
+                } else {
+                    let symbol = self.decoder.next_symbol(&mut mtf_models[sel as usize - 3]) as usize;
+                    mtf_move_to_front(&mut mtf, symbol)
+                };
+                block.push(val);
             }
 
             // A block is at most 2^block_bits <= 2^24 symbols; a longer one
@@ -2791,7 +3418,7 @@ impl<'a> SitArsenicDecoder<'a> {
             // index in the high 24 bits (blocks hold at most 2^24 symbols)
             // and the byte found there in the low 8, so the random walk
             // below touches one cache line per output byte instead of two.
-            let mut transform = vec![0u32; block.len()];
+            transform.resize(block.len(), 0);
 
             // Optimized 4-way parallel histogram to reduce cache conflicts
             let mut counts0 = [0usize; 256];
@@ -2811,71 +3438,33 @@ impl<'a> SitArsenicDecoder<'a> {
                 counts0[b as usize] += 1;
             }
 
-            // Merge counts
-            let mut counts = [0usize; 256];
-            for i in 0..256 {
-                counts[i] = counts0[i] + counts1[i] + counts2[i] + counts3[i];
-            }
-
-            // Compute prefix sums
+            // Merge counts and compute prefix sums
             let mut sum = 0usize;
-            let mut start_pos = [0usize; 256];
+            let mut current_pos_in_counts = [0usize; 256];
             for i in 0..256 {
-                start_pos[i] = sum;
-                sum += counts[i];
+                current_pos_in_counts[i] = sum;
+                sum += counts0[i] + counts1[i] + counts2[i] + counts3[i];
             }
 
             // Build transform vector
-            let mut current_pos_in_counts = start_pos;
             for (i, &b) in block.iter().enumerate() {
                 transform[current_pos_in_counts[b as usize]] = ((i as u32) << 8) | u32::from(b);
                 current_pos_in_counts[b as usize] += 1;
             }
 
-            let mut byte_count = 0;
-            let mut idx = transform_index_start;
-            let mut count = 0;
-            let mut last = 0u8;
-            let mut repeat = 0;
-            let mut rand_idx = 0;
-            let mut rand_val = RANDOMIZATION_TABLE[0] as usize;
-
-            while (byte_count < block.len() || repeat > 0) && output.len() < uncomp_len {
-                if repeat > 0 {
-                    output.push(last);
-                    repeat -= 1;
-                } else {
-                    let entry = transform[idx];
-                    idx = (entry >> 8) as usize;
-                    let mut b = entry as u8;
-
-                    if randomized && rand_val == byte_count {
-                        b ^= 1;
-                        rand_idx = (rand_idx + 1) & 255;
-                        rand_val += RANDOMIZATION_TABLE[rand_idx] as usize;
-                    }
-                    byte_count += 1;
-
-                    if count == 4 {
-                        count = 0;
-                        if b == 0 {
-                            continue;
-                        }
-                        repeat = (b - 1) as usize;
-                        output.push(last);
-                    } else {
-                        if b == last {
-                            count += 1;
-                        } else {
-                            count = 1;
-                            last = b;
-                        }
-                        output.push(b);
-                    }
-                }
-            }
+            out_pos += if randomized {
+                unbwt_rle_randomized(&transform, transform_index_start, &mut output[out_pos..])
+            } else {
+                unbwt_rle_plain(
+                    &mut transform,
+                    &mut stream_bufs,
+                    transform_index_start,
+                    &mut output[out_pos..],
+                )
+            };
         }
 
+        output.truncate(out_pos);
         Ok(output)
     }
 }
@@ -3585,5 +4174,150 @@ mod tests {
 
         // Compressed should be smaller due to matches
         assert!(compressed.len() < data.len());
+    }
+
+    #[test]
+    fn test_arith_renorm_factor_exact_across_table() {
+        for total in 1u32..=(ARITH_RECIP_TABLE_LEN as u32 - 1) {
+            let max_q = ARITH_ONE / total;
+            let samples = [
+                ARITH_HALF + 1,
+                ARITH_ONE,
+                max_q * total,
+                max_q.saturating_sub(1) * total + (total - 1),
+                ((ARITH_HALF + 1) / total) * total + (total - 1),
+            ];
+            for range in samples {
+                if range <= ARITH_ONE {
+                    assert_eq!(
+                        arith_renorm_factor(range, total),
+                        range / total,
+                        "mismatch for range={range}, total={total}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_mtf_move_to_front_all_indices() {
+        for symbol in 1usize..256 {
+            let mut fast: [u8; 256] = std::array::from_fn(|i| i as u8);
+            let mut reference = fast;
+            let val_fast = mtf_move_to_front(&mut fast, symbol);
+            let val_ref = reference[symbol];
+            reference.copy_within(0..symbol, 1);
+            reference[0] = val_ref;
+            assert_eq!(val_fast, val_ref, "symbol={symbol}");
+            assert_eq!(fast, reference, "symbol={symbol}");
+        }
+    }
+
+    #[test]
+    fn test_unbwt_rle_plain_multistream_matches_reference() {
+        fn build_transform(block: &[u8]) -> Vec<u32> {
+            let mut counts = [0usize; 256];
+            for &b in block {
+                counts[b as usize] += 1;
+            }
+            let mut pos = [0usize; 256];
+            let mut sum = 0usize;
+            for i in 0..256 {
+                pos[i] = sum;
+                sum += counts[i];
+            }
+            let mut transform = vec![0u32; block.len()];
+            for (i, &b) in block.iter().enumerate() {
+                transform[pos[b as usize]] = ((i as u32) << 8) | u32::from(b);
+                pos[b as usize] += 1;
+            }
+            transform
+        }
+
+        fn reference_unbwt(transform: &[u32], start_idx: usize, max_out: usize) -> Vec<u8> {
+            let mut out = vec![0u8; max_out];
+            let mut out_pos = 0usize;
+            let mut idx = start_idx;
+            let mut count = 0u32;
+            let mut last = 0u8;
+            for _ in 0..transform.len() {
+                if out_pos >= max_out {
+                    break;
+                }
+                let e = transform[idx];
+                idx = (e >> 8) as usize;
+                emit_rle_byte(e as u8, &mut count, &mut last, &mut out, &mut out_pos);
+            }
+            out.truncate(out_pos);
+            out
+        }
+
+        // Case 1: Large mixed block (>= 16384) with pseudo-random bytes and RLE-4 runs.
+        let mut mixed = Vec::with_capacity(20_000);
+        let mut x = 0x1234_5678u32;
+        while mixed.len() < 20_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let b = (x >> 24) as u8;
+            if (x & 0x3f) == 0 && mixed.len() + 5 <= 20_000 {
+                mixed.extend_from_slice(&[b, b, b, b, ((x >> 16) & 7) as u8]);
+            } else {
+                mixed.push(b);
+            }
+        }
+        // Case 2: Degenerate all-identical block (20,000 self-loops).
+        let identical = vec![b'A'; 20_000];
+        // Case 3: Periodic repeating pattern.
+        let periodic: Vec<u8> = (0..20_000).map(|i| if i % 2 == 0 { b'A' } else { b'B' }).collect();
+
+        let mut stream_bufs = Vec::new();
+        for (label, block, start_idx, max_out) in [
+            ("mixed-full", &mixed, 1234usize, 40_000usize),
+            ("mixed-trunc", &mixed, 7777usize, 10_003usize),
+            ("identical", &identical, 0usize, 30_000usize),
+            ("periodic", &periodic, 5usize, 20_000usize),
+        ] {
+            let reference_t = build_transform(block);
+            let expected = reference_unbwt(&reference_t, start_idx, max_out);
+
+            let mut fast_t = reference_t;
+            let mut actual = vec![0u8; max_out];
+            let written = unbwt_rle_plain(&mut fast_t, &mut stream_bufs, start_idx, &mut actual);
+            actual.truncate(written);
+            assert_eq!(actual, expected, "case {label}");
+        }
+    }
+
+    #[test]
+    fn test_huffman_fast_table_matches_long_and_short_codes() {
+        // Explicit lengths spanning 1 bit up to 13 bits (exercising both fast LUT and tree fallback).
+        let mut lengths = vec![0i32; 16];
+        lengths[0] = 1;
+        lengths[1] = 2;
+        lengths[2] = 3;
+        lengths[3] = 4;
+        lengths[4] = 5;
+        lengths[5] = 6;
+        lengths[6] = 7;
+        lengths[7] = 8;
+        lengths[8] = 9;
+        lengths[9] = 10;
+        lengths[10] = 11;
+        lengths[11] = 12;
+        lengths[12] = 13;
+        lengths[13] = 13;
+
+        let encoder = HuffmanEncoder::from_lengths(&lengths, lengths.len());
+        let decoder = HuffmanDecoder::from_lengths(&lengths, lengths.len());
+        let seq: Vec<usize> = (0..14).chain((0..14).rev()).collect();
+        let mut writer = BitWriter::new();
+        for &sym in &seq {
+            encoder.encode(&mut writer, sym);
+        }
+        let encoded = writer.finish();
+        let mut reader = BitReader::new(&encoded);
+        let decoded: Vec<usize> = (0..seq.len())
+            .map(|_| decoder.decode_le(&mut reader) as usize)
+            .collect();
+        assert_eq!(decoded, seq);
     }
 }
