@@ -3641,12 +3641,16 @@ impl ArsenicBlockWorkspace {
 
 struct SitArsenicDecoder<'a> {
     decoder: ArithmeticDecoder<'a>,
+    #[cfg(all(test, not(target_family = "wasm")))]
+    fail_spawn: bool,
 }
 
 impl<'a> SitArsenicDecoder<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self {
             decoder: ArithmeticDecoder::new(data),
+            #[cfg(all(test, not(target_family = "wasm")))]
+            fail_spawn: false,
         }
     }
 
@@ -3811,7 +3815,12 @@ impl<'a> SitArsenicDecoder<'a> {
                 &mut output,
             )
         } else {
-            self.decompress_multi_block(
+            #[cfg(target_family = "wasm")]
+            let decode = Self::decompress_sequential;
+            #[cfg(not(target_family = "wasm"))]
+            let decode = Self::decompress_multi_block;
+            decode(
+                self,
                 first,
                 &mut initial_model,
                 &mut selector_model,
@@ -3826,9 +3835,8 @@ impl<'a> SitArsenicDecoder<'a> {
         Ok(output)
     }
 
-    #[cfg(target_family = "wasm")]
     #[allow(clippy::too_many_arguments)]
-    fn decompress_multi_block(
+    fn decompress_sequential(
         &mut self,
         first: DecodedArsenicBlock,
         initial_model: &mut ArithmeticModel,
@@ -3894,8 +3902,9 @@ impl<'a> SitArsenicDecoder<'a> {
         let output_full = AtomicBool::new(false);
         let output_full_ref = &output_full;
 
-        std::thread::scope(|s| {
-            let worker = s.spawn(move || {
+        let result = std::thread::scope(|s| {
+            let output = &mut *output;
+            let finish = move || {
                 let mut ws = ArsenicBlockWorkspace::new(block_size);
                 let mut out_pos = 0usize;
                 while let Ok(blk) = work_rx.recv() {
@@ -3914,7 +3923,17 @@ impl<'a> SitArsenicDecoder<'a> {
                     let _ = recycle_tx.send(blk.tokens);
                 }
                 out_pos
-            });
+            };
+            let spawn = || {
+                #[cfg(test)]
+                if self.fail_spawn {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                std::thread::Builder::new().spawn_scoped(s, finish)
+            };
+            let Ok(worker) = spawn() else {
+                return Err(first);
+            };
 
             let mut allocated_bufs = 1usize;
             if work_tx.send(first).is_ok() {
@@ -3953,7 +3972,19 @@ impl<'a> SitArsenicDecoder<'a> {
                 }
             }
             drop(work_tx);
-            worker.join().unwrap()
+            Ok(worker.join().unwrap())
+        });
+        // No tokens have been handed off or consumed on a failed spawn.
+        result.unwrap_or_else(|first| {
+            self.decompress_sequential(
+                first,
+                initial_model,
+                selector_model,
+                mtf_models,
+                block_bits,
+                block_size,
+                output,
+            )
         })
     }
 }
@@ -4756,7 +4787,9 @@ mod tests {
         // Case 2: Degenerate all-identical block (20,000 self-loops).
         let identical = vec![b'A'; 20_000];
         // Case 3: Periodic repeating pattern.
-        let periodic: Vec<u8> = (0..20_000).map(|i| if i % 2 == 0 { b'A' } else { b'B' }).collect();
+        let periodic: Vec<u8> = (0..20_000)
+            .map(|i| if i % 2 == 0 { b'A' } else { b'B' })
+            .collect();
 
         let mut stream_bufs = Vec::new();
         for (label, block, start_idx, max_out) in [
@@ -4915,6 +4948,13 @@ mod tests {
         let mut dec_trunc = SitArsenicDecoder::new(&compressed);
         let decoded_trunc = dec_trunc.decompress(trunc_len).expect("truncated decode");
         assert_eq!(decoded_trunc, payload[..trunc_len]);
+
+        #[cfg(not(target_family = "wasm"))]
+        for limit in [payload.len(), trunc_len, 17] {
+            let mut fallback = SitArsenicDecoder::new(&compressed);
+            fallback.fail_spawn = true;
+            assert_eq!(fallback.decompress(limit).unwrap(), payload[..limit]);
+        }
 
         // Zero-length target returns empty without error.
         let mut dec_zero = SitArsenicDecoder::new(&compressed);
