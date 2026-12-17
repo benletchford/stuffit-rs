@@ -323,6 +323,182 @@ impl SitArchive {
         self.entries.push(entry);
     }
 
+    /// Decompress every entry's `(data_fork, resource_fork)` in archive order.
+    ///
+    /// Equivalent to calling [`SitEntry::decompressed_forks`] on each entry in
+    /// order. On non-wasm targets, archives with multiple compressed file
+    /// entries are decompressed in parallel across worker threads (scheduled
+    /// largest-first with automatic sequential fallback if thread creation
+    /// fails) while preserving exact archive order and deterministic
+    /// first-error reporting.
+    #[allow(clippy::type_complexity)]
+    pub fn decompressed_forks(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, SitError> {
+        self.decompressed_forks_with_options(false)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn decompressed_forks_with_options(
+        &self,
+        #[allow(unused_variables)] fail_spawn: bool,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, SitError> {
+        if self.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        #[cfg(target_family = "wasm")]
+        {
+            self.entries
+                .iter()
+                .map(SitEntry::decompressed_forks)
+                .collect()
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            type ForkPair = (Vec<u8>, Vec<u8>);
+            type EntryForkResult = Result<ForkPair, SitError>;
+
+            const MIN_PARALLEL_BYTES: u64 = 64 * 1024;
+            const MIN_BYTES_PER_WORKER: u64 = 192 * 1024;
+
+            let mut compressed_count = 0usize;
+            let mut total_bytes = 0u64;
+            let mut max_entry_bytes = 0u64;
+            for entry in &self.entries {
+                if entry.is_compressed
+                    && (!entry.data_fork.is_empty() || !entry.resource_fork.is_empty())
+                {
+                    compressed_count += 1;
+                    let ulen = u64::from(entry.data_ulen) + u64::from(entry.rsrc_ulen);
+                    let weight = if ulen > 0 {
+                        ulen
+                    } else {
+                        (entry.data_fork.len() + entry.resource_fork.len()) as u64
+                    };
+                    total_bytes += weight;
+                    if weight > max_entry_bytes {
+                        max_entry_bytes = weight;
+                    }
+                }
+            }
+
+            let parallelism = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1);
+            // Only spawn threads when there is meaningful work outside the
+            // single largest entry that can actually overlap with it.
+            let parallelizable_bytes = total_bytes.saturating_sub(max_entry_bytes);
+            if compressed_count <= 1
+                || parallelizable_bytes < MIN_PARALLEL_BYTES
+                || parallelism <= 1
+            {
+                return self
+                    .entries
+                    .iter()
+                    .map(SitEntry::decompressed_forks)
+                    .collect();
+            }
+
+            // Schedule non-empty entries largest-first (LPT) so large files
+            // start immediately across all cores instead of straggling at the tail.
+            let mut work: Vec<(usize, u64)> = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.data_fork.is_empty() || !e.resource_fork.is_empty())
+                .map(|(idx, e)| {
+                    let ulen = u64::from(e.data_ulen) + u64::from(e.rsrc_ulen);
+                    let weight = if ulen > 0 {
+                        ulen
+                    } else {
+                        (e.data_fork.len() + e.resource_fork.len()) as u64
+                    };
+                    (idx, weight)
+                })
+                .collect();
+            work.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let max_useful_workers = ((total_bytes / MIN_BYTES_PER_WORKER) as usize).max(2);
+            let worker_count = parallelism.min(work.len()).min(max_useful_workers);
+            let next_job = AtomicUsize::new(0);
+            let earliest_err = AtomicUsize::new(usize::MAX);
+
+            let run_worker = || {
+                let mut local: Vec<(usize, EntryForkResult)> = Vec::new();
+                loop {
+                    let job = next_job.fetch_add(1, Ordering::Relaxed);
+                    if job >= work.len() {
+                        break;
+                    }
+                    let orig_idx = work[job].0;
+                    if orig_idx >= earliest_err.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let res = self.entries[orig_idx].decompressed_forks();
+                    if res.is_err() {
+                        earliest_err.fetch_min(orig_idx, Ordering::Relaxed);
+                    }
+                    local.push((orig_idx, res));
+                }
+                local
+            };
+
+            let mut slots: Vec<Option<EntryForkResult>> =
+                (0..self.entries.len()).map(|_| None).collect();
+
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(worker_count - 1);
+                for _ in 1..worker_count {
+                    let spawn_res = if fail_spawn {
+                        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                    } else {
+                        std::thread::Builder::new().spawn_scoped(s, run_worker)
+                    };
+                    if let Ok(handle) = spawn_res {
+                        handles.push(handle);
+                    } else {
+                        break;
+                    }
+                }
+
+                // Calling thread always participates so even 0 spawned helpers
+                // drain the entire queue cleanly without a separate fallback path.
+                for (idx, res) in run_worker() {
+                    slots[idx] = Some(res);
+                }
+                for handle in handles {
+                    let items = match handle.join() {
+                        Ok(items) => items,
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    };
+                    for (idx, res) in items {
+                        slots[idx] = Some(res);
+                    }
+                }
+            });
+
+            let mut out = Vec::with_capacity(self.entries.len());
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.data_fork.is_empty() && entry.resource_fork.is_empty() {
+                    out.push((Vec::new(), Vec::new()));
+                } else {
+                    match slots[idx].take() {
+                        Some(Ok(forks)) => out.push(forks),
+                        Some(Err(err)) => return Err(err),
+                        None => {
+                            return Err(SitError::Decompression(
+                                "Missing decompressed entry result".into(),
+                            ))
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+
     /// Serialize the archive to bytes in StuffIt 5.0 format (uncompressed).
     pub fn serialize(&self) -> Result<Vec<u8>, SitError> {
         self.serialize_internal(METHOD_STORE)
@@ -5010,5 +5186,100 @@ mod tests {
         let mut dec = SitArsenicDecoder::new(&truncated);
         let out = dec.decompress(1024).expect("should terminate cleanly");
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn test_archive_decompressed_forks_parallel_order_fallback_and_first_error() {
+        // Empty archive
+        assert!(SitArchive::new().decompressed_forks().unwrap().is_empty());
+
+        // Multi-file archive exceeding MIN_PARALLEL_BYTES with folders, Method 13,
+        // Method 15 (Arsenic), and resource forks of varying sizes.
+        let mut archive = SitArchive::new();
+        archive.add_entry(SitEntry {
+            name: "folder".to_string(),
+            data_fork: Vec::new(),
+            resource_fork: Vec::new(),
+            file_type: [0; 4],
+            creator: [0; 4],
+            is_folder: true,
+            data_method: 0,
+            rsrc_method: 0,
+            data_ulen: 0,
+            rsrc_ulen: 0,
+            finder_flags: 0,
+            creation_date: 0,
+            modification_date: 0,
+            is_compressed: false,
+            format: ArchiveFormat::Sit5,
+        });
+        for i in 0..4usize {
+            let size = 18_000 + i * 2_000;
+            let mut rng = 0x1234_5678u32.wrapping_add((i as u32).wrapping_mul(0x9e37_79b9));
+            let mut data = Vec::with_capacity(size);
+            for _ in 0..size {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                data.push((rng >> 24) as u8);
+            }
+            let mut rsrc = Vec::with_capacity(size / 4);
+            for _ in 0..(size / 4) {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                rsrc.push((rng >> 24) as u8);
+            }
+            archive.add_entry(SitEntry {
+                name: format!("folder/file_{i}.bin"),
+                data_fork: data,
+                resource_fork: rsrc,
+                file_type: *b"DATA",
+                creator: *b"TEST",
+                is_folder: false,
+                data_method: 0,
+                rsrc_method: 0,
+                data_ulen: 0,
+                rsrc_ulen: 0,
+                finder_flags: 0,
+                creation_date: 0,
+                modification_date: 0,
+                is_compressed: false,
+                format: ArchiveFormat::Sit5,
+            });
+        }
+
+        for method in [METHOD_SIT13, METHOD_BWT] {
+            let bytes = archive.serialize_with_method(method).unwrap();
+            let parsed = SitArchive::parse(&bytes).unwrap();
+            let seq: Vec<(Vec<u8>, Vec<u8>)> = parsed
+                .entries
+                .iter()
+                .map(|e| e.decompressed_forks().unwrap())
+                .collect();
+            let par = parsed.decompressed_forks().unwrap();
+            assert_eq!(par, seq, "parallel mismatch for method {method}");
+
+            let fallback = parsed.decompressed_forks_with_options(true).unwrap();
+            assert_eq!(
+                fallback, seq,
+                "fail_spawn fallback mismatch for method {method}"
+            );
+        }
+
+        // Deterministic first-error-in-archive-order even when a larger later
+        // entry is scheduled before a smaller earlier entry by LPT sorting.
+        let bytes = archive.serialize_with_method(METHOD_SIT13).unwrap();
+        let mut corrupt = SitArchive::parse(&bytes).unwrap();
+        // Entry 1 (smallest) has invalid SIT13 header code 7; entry 4 (largest,
+        // scheduled first by LPT) has invalid SIT13 header code 8. Result must
+        // always report code 7 (first in archive order).
+        corrupt.entries[1].data_fork[0] = 0x70;
+        corrupt.entries[4].data_fork[0] = 0x80;
+        for _ in 0..8 {
+            let err = corrupt
+                .decompressed_forks()
+                .expect_err("corrupt archive must fail");
+            assert!(
+                matches!(&err, SitError::Decompression(msg) if msg.contains("Invalid SIT13 code: 7")),
+                "expected first archive-order error for SIT13 code 7, got {err:?}"
+            );
+        }
     }
 }
