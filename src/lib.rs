@@ -1692,8 +1692,8 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn from_bit_pos(data: &'a [u8], bit_pos: usize) -> Self {
-        let byte_pos = bit_pos >> 3;
+    fn from_bit_pos(data: &'a [u8], bit_pos: u64) -> Self {
+        let byte_pos = (bit_pos >> 3) as usize;
         let bit_off = (bit_pos & 7) as u32;
         if byte_pos >= data.len() {
             return Self {
@@ -2460,6 +2460,12 @@ fn sit13_preset_decoders(idx: usize) -> &'static Sit13TableSet {
     })
 }
 
+// A fork can exceed 512 MiB even on 32-bit targets.
+#[inline]
+fn sit13_bit_pos(byte_pos: usize, bits_in_buf: u32) -> u64 {
+    byte_pos as u64 * 8 + u64::from(64 - bits_in_buf)
+}
+
 struct Sit13Decoder<'a> {
     reader: BitReader<'a>,
 }
@@ -2514,13 +2520,13 @@ impl<'a> Sit13Decoder<'a> {
         let mut finished = false;
 
         let data = self.reader.data;
-        let mut bit_pos = self.reader.pos * 8 - self.reader.bits_in_buf as usize;
+        let mut bit_pos = self.reader.pos as u64 * 8 - u64::from(self.reader.bits_in_buf);
 
         // Fast inner loop: register-resident 64-bit LE Variant-4 bit window
         // (refills only when `bits_in_buf` runs low, keeping literal decode at
         // 1 table load + 1 shift with zero input memory traffic), pre-baked
         // offset table, and safe wild 8/16-byte LZ77 copies.
-        if data.len() >= 8 && uncomp_len >= 16 && (bit_pos >> 3) <= data.len() - 8 {
+        if data.len() >= 8 && uncomp_len >= 16 && (bit_pos >> 3) <= (data.len() - 8) as u64 {
             let fast_byte_limit = data.len() - 8;
             let fast_out_limit = uncomp_len - 16;
             let first_fast: &[i32; HUFFMAN_FAST_SIZE] = &first_code.fast_table;
@@ -2528,7 +2534,7 @@ impl<'a> Sit13Decoder<'a> {
             let offset_fast: &[i32; HUFFMAN_FAST_SIZE] = &offset_code.fast_table;
             let out = output.as_mut_slice();
 
-            let mut byte_pos = bit_pos >> 3;
+            let mut byte_pos = (bit_pos >> 3) as usize;
             let init_off = (bit_pos & 7) as u32;
             let init_chunk: [u8; 8] = data[byte_pos..byte_pos + 8].try_into().unwrap();
             let mut bit_buf = u64::from_le_bytes(init_chunk) >> init_off;
@@ -2542,7 +2548,7 @@ impl<'a> Sit13Decoder<'a> {
                     let consumed = 64 - bits_in_buf;
                     byte_pos += (consumed >> 3) as usize;
                     if byte_pos > fast_byte_limit {
-                        bit_pos = (byte_pos << 3) + (consumed & 7) as usize;
+                        bit_pos = byte_pos as u64 * 8 + u64::from(consumed & 7);
                         break;
                     }
                     let bit_off = consumed & 7;
@@ -2576,12 +2582,12 @@ impl<'a> Sit13Decoder<'a> {
                         }
                         continue;
                     }
-                    let iter_start_bit_pos = (byte_pos << 3) + (64 - bits_in_buf) as usize;
+                    let iter_start_bit_pos = sit13_bit_pos(byte_pos, bits_in_buf);
                     bit_buf >>= bits;
                     bits_in_buf -= bits;
                     if sym >= 320 {
                         finished = true;
-                        bit_pos = (byte_pos << 3) + (64 - bits_in_buf) as usize;
+                        bit_pos = sit13_bit_pos(byte_pos, bits_in_buf);
                         break;
                     }
                     if bits_in_buf < (15 + HUFFMAN_FAST_BITS as u32 + 15) {
@@ -2598,7 +2604,7 @@ impl<'a> Sit13Decoder<'a> {
                     }
                     (sym, iter_start_bit_pos)
                 } else {
-                    let iter_start_bit_pos = (byte_pos << 3) + (64 - bits_in_buf) as usize;
+                    let iter_start_bit_pos = sit13_bit_pos(byte_pos, bits_in_buf);
                     if bits_in_buf < 32 {
                         let consumed = 64 - bits_in_buf;
                         byte_pos += (consumed >> 3) as usize;
@@ -2614,7 +2620,7 @@ impl<'a> Sit13Decoder<'a> {
                     let (sym, bits) = cur_dec.decode_le_slow_from_node(entry, bit_buf);
                     if sym < 0 {
                         finished = true;
-                        bit_pos = (byte_pos << 3) + (64 - bits_in_buf) as usize;
+                        bit_pos = sit13_bit_pos(byte_pos, bits_in_buf);
                         break;
                     }
                     bit_buf >>= bits;
@@ -2628,7 +2634,7 @@ impl<'a> Sit13Decoder<'a> {
                     }
                     if sym >= 320 {
                         finished = true;
-                        bit_pos = (byte_pos << 3) + (64 - bits_in_buf) as usize;
+                        bit_pos = sit13_bit_pos(byte_pos, bits_in_buf);
                         break;
                     }
                     if bits_in_buf < (15 + HUFFMAN_FAST_BITS as u32 + 15) {
@@ -2686,7 +2692,7 @@ impl<'a> Sit13Decoder<'a> {
                     let (bit_len, bits) = offset_code.decode_le_slow_from_node(off_entry, bit_buf);
                     if bit_len < 0 {
                         finished = true;
-                        bit_pos = (byte_pos << 3) + (64 - bits_in_buf) as usize;
+                        bit_pos = sit13_bit_pos(byte_pos, bits_in_buf);
                         break;
                     }
                     bit_buf >>= bits;
@@ -2706,7 +2712,7 @@ impl<'a> Sit13Decoder<'a> {
 
                 if offset > out_pos {
                     finished = true;
-                    bit_pos = (byte_pos << 3) + (64 - bits_in_buf) as usize;
+                    bit_pos = sit13_bit_pos(byte_pos, bits_in_buf);
                     break;
                 }
                 cur_fast = second_fast;
@@ -2770,7 +2776,7 @@ impl<'a> Sit13Decoder<'a> {
             }
 
             if !finished && out_pos > fast_out_limit {
-                bit_pos = (byte_pos << 3) + (64 - bits_in_buf) as usize;
+                bit_pos = sit13_bit_pos(byte_pos, bits_in_buf);
             }
             use_second =
                 std::ptr::eq(cur_dec, second_code) && !std::ptr::eq(first_code, second_code);
@@ -5696,6 +5702,13 @@ mod tests {
                 "expected first archive-order error for SIT13 code 7, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn sit13_handoff_crosses_32_bit_boundary() {
+        assert_eq!(sit13_bit_pos((1 << 29) - 1, 53), (1u64 << 32) + 3);
+        let reader = BitReader::from_bit_pos(&[0xff], (1u64 << 32) + 3);
+        assert_eq!(reader.bits_in_buf, 0);
     }
 
     #[test]
