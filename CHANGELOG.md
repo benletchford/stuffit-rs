@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.2](https://github.com/benletchford/stuffit-rs/compare/v0.4.1...v0.4.2) (2026-12-18)
+
+
+### Performance Improvements
+
+* accelerate Method 13 decoding and Arsenic symbol selection ([41134c8](https://github.com/benletchford/stuffit-rs/commit/41134c89d4ea0a9b33608f9eda2c0f414f5432d8))
+* **archive:** decompress archive forks in parallel ([4a1de30](https://github.com/benletchford/stuffit-rs/commit/4a1de30aeb6d7a1ef6ac3a16afb98d2108c52c2e))
+* speed up Arsenic arithmetic/BWT and SIT13 Huffman decoding ([#40](https://github.com/benletchford/stuffit-rs/issues/40)) ([78373b7](https://github.com/benletchford/stuffit-rs/commit/78373b74cf822f1cfe53b34be80156123db64d29))
+
 ## [0.4.1](https://github.com/benletchford/stuffit-rs/compare/v0.4.0...v0.4.1) (2026-12-08)
 
 
